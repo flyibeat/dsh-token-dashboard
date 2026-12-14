@@ -368,7 +368,7 @@ function bindSortTh(t,onPick){
 var BASE=location.pathname.replace(/[^\/]*$/,'');
 // 前端版本号：改了这个文件就改这一行。后端版本号在 usage_server.py 的 BE_VER，
 // 由 /api/data 带过来，页头会同时显示两者。
-var FE_VER='v1.0.2';
+var FE_VER='v1.1.0';
 var tip=document.getElementById('tip');
 
 function fmt(n){ n=Number(n||0); return n.toLocaleString('en-US'); }
@@ -741,8 +741,15 @@ function renderCards(){
       cards.push([dl+'总词元', Mlabel(last.total), hint]);
       cards.push([dl+'未缓存输入', Mlabel(last.fresh),
         last.inputTotal?('占'+dl+'输入 '+(last.fresh/last.inputTotal*100).toFixed(1)+'%'):'']);
-      cards.push([dl+'缓存命中', Mlabel(last.cached),
-        last.inputTotal?('占'+dl+'输入 '+(last.cached/last.inputTotal*100).toFixed(1)+'%'):'']);
+      // 「缓存命中」卡只看体量：副行给精确词元数（与「总词元」卡同一写法）。
+      // 命中率单独一张卡，避免两张卡并排显示同一个百分比。
+      cards.push([dl+'缓存命中', Mlabel(last.cached), fmt(last.cached)+' 词元']);
+      // 「缓存命中率」单日卡：口径与多天视图、月度汇总完全一致 ——
+      // 缓存命中 ÷ 输入合计（未缓存输入＋缓存命中＋缓存写入）。
+      // 「未缓存输入」卡的副行已给「占输入 X%」，两者互补；这张卡是比率本身。
+      // 分母为 0（当天没有任何输入词元）时显示「—」，不写 0.0% 假装算得出来。
+      cards.push([dl+'缓存命中率', last.inputTotal?(last.cached/last.inputTotal*100).toFixed(1)+'%':'—',
+        last.inputTotal?('命中 '+Mlabel(last.cached)+' ／ 输入合计 '+Mlabel(last.inputTotal)):'当天无输入词元']);
       cards.push([dl+'输出词元', Mlabel(last.output),
         last.total?('占'+dl+'总词元 '+(last.output/last.total*100).toFixed(1)+'%'):'']);
       cards.push([dl+' API 请求数', fmt(last.req),
