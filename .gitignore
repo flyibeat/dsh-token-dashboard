@@ -1,5 +1,9 @@
 # 故意忽略运行时产物：缓存、日志、打包中间物、打包产物
 
+# 本地版本日志和待发版清单；发布页只使用附注标签的简短摘要。
+/CHANGELOG.md
+/PENDING.md
+
 scan-cache.json
 scan-cache.json.tmp
 usage-history.sqlite3
