@@ -173,7 +173,7 @@ td .mu{font-size:11px;font-weight:500;color:var(--tx2);margin-left:2px}
 <div class="hd">
   <div>
     <h1>DeepSeek Harness 词元用量看板</h1>
-    <div class="sub">数据源 <code>~/.dsh/sessions/**/session.v*.jsonl.zstd</code> ｜ 覆盖 <span id="span">—</span> ｜ 共 <span id="recn">—</span> 条请求记录 ｜ 单位统一为 M（百万词元）<span id="ver"></span></div>
+    <div class="sub"><span id="ledger">会话日志</span> ｜ 覆盖 <span id="span">—</span> ｜ 共 <span id="recn">—</span> 条请求记录<span id="retained"></span> ｜ 单位统一为 M（百万词元）<span id="ver"></span></div>
   </div>
   <div class="live">
     <span class="dot" id="dot"></span>
@@ -1098,7 +1098,7 @@ function sessCols(){
 }
 function sessSortKey(s){
   var sid=String(s.session==null?'':s.session);
-  return s.title || shortSid(sid);
+  return s.retained ? '历史留存' : (s.title || shortSid(sid));
 }
 // 会话 ID 的短形式。DSH 的会话 ID 是 `session-<uuid>`（早期版本是裸 uuid），
 // 所以不能直接取前 8 位 —— 那样每个会话都会显示成一模一样的「session-」。
@@ -1142,7 +1142,7 @@ function renderSessions(){
     var s=r.s;
     var sid=String(s.session==null?'':s.session);
     var short=shortSid(sid);
-    var full=s.title||'';
+    var full=s.retained ? '历史留存' : (s.title||'');
     // 悬停给全量信息：完整标题 + 工作目录 + 完整会话 ID（同名会话靠 ID 区分）
     var tipv=(full||'(无标题)')+(s.cwd?'\n'+s.cwd:'')+'\n'+sid;
     // 标题不再在 JS 里截字符：整串交给 CSS，由 --sess-w 决定露出多少、自动补省略号
@@ -1289,8 +1289,13 @@ function load(force){
     DATA=j;
     checkPageVer(j.htmlMtime, j.serverVersion);
     var st=document.getElementById('status'), dot=document.getElementById('dot');
-    dot.className='dot'+(j.building?' busy':'');
-    st.textContent='数据更新于 '+(j.generatedAt||'').slice(11,19)+'　每 '+j.refreshSec+' 秒自动刷新';
+    dot.className='dot'+(j.scanError?' err':j.building?' busy':'');
+    st.textContent=(j.scanError?'扫描异常':('数据更新于 '+(j.generatedAt||'').slice(11,19)))+'　每 '+j.refreshSec+' 秒自动刷新';
+    var h=j.history, ledger=document.getElementById('ledger'), kept=document.getElementById('retained');
+    ledger.textContent=h?'会话日志 + 历史账本':'会话日志';
+    ledger.title=h?'成功入账的用量不会随会话删除。备份时请保留 usage-history.sqlite3。':'';
+    kept.textContent=h&&h.retainedRecords?'（含历史留存 '+fmt(h.retainedRecords)+' 条）':'';
+    kept.title=h&&h.retainedRecords?'本轮未扫到的 '+fmt(h.retainedSessions)+' 个会话共 '+fmt(h.retainedTokens)+' 词元，已计入总量。':'';
     document.getElementById('span').textContent=((j.span&&j.span.from)||'').slice(0,10)+' ~ '+((j.span&&j.span.to)||'').slice(0,10);
     document.getElementById('recn').textContent=fmt(j.recordCount);
     document.getElementById('err').innerHTML=warnHTML(j);

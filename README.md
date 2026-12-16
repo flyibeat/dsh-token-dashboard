@@ -18,6 +18,7 @@ start.cmd/.sh     ← 一键启动
 |---|---|
 | **零依赖** | Python 侧只用标准库（`http.server` / `json` / `collections`）。zstd 解压走四级降级，见下文 |
 | **增量扫描** | 按 `[mtime, size]` 签名缓存，只重解析变动的文件；首次全量耗时随日志体积增长，后续复用解析缓存 |
+| **历史留存** | 成功扫描的用量存入程序目录的 `usage-history.sqlite3`，归档、删除会话或重建扫描缓存都不清账 |
 | **前端热加载** | `dashboard.html` 是独立文件。改完存盘即可，页面 30 秒内自动重载，不用重启后端 |
 | **只读且克制** | 不存储或展示会话正文；带用量的完整事件仅在内存生成判重摘要，缓存只保留计数、来源、摘要与继承标记 |
 | **跨平台** | Windows / macOS / Linux 通用。数据根四级 fallback，以服务 / 计划任务等非交互身份运行也能自动定位 |
@@ -41,7 +42,7 @@ python usage_server.py
 
 ## 数据来源
 
-程序只读两处，**全部位于 dsh 的数据目录**（默认 `~/.dsh`）：
+从 dsh 的数据目录（默认 `~/.dsh`）只读以下两处，另在看板程序目录维护自己的缓存和账本：
 
 | 来源 | 用途 | 取哪些字段 |
 |---|---|---|
@@ -52,6 +53,17 @@ python usage_server.py
 
 > **缓存里存什么**：`scan-cache.json` 的 v2 缓存按文件保存签名、用量与来源、完整事件的 SHA-256 摘要、继承标记和异常计数。
 > **不保存会话正文、标题或 cwd 元数据**；旧版缓存自动失效并重建。原始解析记录全部保留，汇总时才消除重复。
+
+### 历史账本：先入账，再删会话
+
+1. 升级时保留原程序目录的 `scan-cache.json`。首次启动会接管同一数据根下有效的 v2 缓存记录，包括日志已消失的记录；没有完整事件指纹的旧缓存需从仍在的日志重扫。
+2. 删除会话前，确认最后一次请求已出现在看板中、没有扫描告警。默认每 60 秒扫描；点「刷新」后等更新时间变化。未被扫描且缓存中也不存在的用量无法补回。
+3. 看板把当前和历史请求一起按原发生时间统计。页头「历史留存」表示本轮没扫到对应会话日志的用量（也可能是临时不可读），已包含在合计中。此类会话只显示短编号，不从旧投影显示标题和目录。
+4. **账本不是缓存**。脚本版放在脚本旁，打包版放在可执行文件旁。备份或迁移前先停服务，复制 `usage-history.sqlite3`，如有同名 `-journal`、`-wal` 或 `-shm` 辅助文件也一并保留。只复制程序或缓存不能带走完整历史。
+
+账本使用 Python 标准库 `sqlite3`（SQLite ≥ 3.24），按规范化会话根路径的摘要隔离数据。更换 `--home` 不会混算不同数据根；切回原路径可查看原历史。移动看板时请携带账本，保持数据根路径不变。账本不自动过期，删除或损坏账本后，已经没有任何日志或缓存副本的用量只能从备份恢复。
+
+账本读写失败时不覆盖旧缓存，页面会提示失败，优先保留上次成功结果；启动时解压失败则可显示已保存的历史和告警。先检查程序目录写权限、剩余空间及数据库版本，**不要删库重试**。
 
 ### 数据根定位（四级 fallback）
 
@@ -94,8 +106,7 @@ dsh 把会话事件流写成 `session.v<N>.jsonl.zstd`。两点注意：
 - Node 的 `zstdDecompressSync` / `createZstdDecompress` **只解第一帧就停**（实测 1.2 MB 只吐 200 字节），
   必须按帧魔数 `28 B5 2F FD` 切开逐帧解再拼。
 - `ZstdDecompressor.decompress()`（`zstandard` 包）同样只解单帧，要用 `stream_reader`。
-- dsh 写的帧**不带 `Frame_Content_Size`**（`ZSTD_getFrameContentSize` 返回 `UNKNOWN`），
-  得先用 `ZSTD_decompressBound` 拿输出上界再分配缓冲。
+- `ZSTD_getFrameContentSize` 只描述第一帧，且该帧不一定声明长度。用 `ZSTD_decompressBound` 对整份输入求上界，避免多帧日志的缓冲区过小。
 
 四个后端在本机 40 个日志文件上做过交叉验证，解压结果**逐字节相同**
 （`total_out = 29,376,483` 字节，sha256 一致）。
@@ -123,7 +134,7 @@ dsh 把会话事件流写成 `session.v<N>.jsonl.zstd`。两点注意：
 | `--port N` | 临时换端口，等价于 `DSH_USAGE_PORT` |
 | `--home PATH` | 临时指定数据目录，等价于 `DSH_USAGE_HOME` |
 | `--open` | 启动后自动打开浏览器（后台常驻时不要加） |
-| `--rebuild` | 忽略缓存，强制全量重扫 |
+| `--rebuild` | 强制重解析现有日志，不清空账本，不跳过首次迁移 |
 | `--version` | 只打印版本号后退出 |
 
 带值的参数两种写法都认：`--port 8800` 与 `--port=8800` 等价。
@@ -135,6 +146,8 @@ dsh 把会话事件流写成 `session.v<N>.jsonl.zstd`。两点注意：
 | `GET /` | 看板页面。优先用程序目录下的 `dashboard.html`，没有则用内嵌副本 |
 | `GET /api/data` | 完整聚合数据（`days` / `months` / `models` / `sessions` / `hours` / `recordCount` / `source` / `span` / `htmlMtime` / `serverVersion` / `cacheVersion` / `deduplicated`）。带 `?force=1` 触发立即重扫 |
 | `GET /api/health` | 运行状态（`records` / `files` / `error` / `scanSeconds` / `dataRoot` / `dataRootSource` / `zstdBackend` / `sessionMetaOk` / `version` / `cacheVersion` / `deduplicated`） |
+
+两个接口都提供 `history`：账本格式 `version` 及本轮日志缺失的会话数 `retainedSessions`、请求数 `retainedRecords`、词元数 `retainedTokens`（均为去重后已计入的部分）。会话行用 `retained` 标记。`files` 只计本轮日志，`records` 计全部已入账请求，`files=0` 不再意味着没有用量。
 
 **没有内置鉴权。** 安全性依赖默认只绑 `127.0.0.1`。若要对外提供，请在前面套一层带鉴权的反向代理。
 
@@ -180,7 +193,8 @@ dsh 的会话目录里可能同时留着 `session.v3.jsonl.zstd` 和 `session.v4
 - 原调用存在：继承副本不再计入，归属原会话；派生会话后来新产生的调用照常累计。
 - 原调用缺失：保留一份继承记录，避免仅存的真实用量丢失。
 - 多重继承：相同继承事件仍只保留一次；普通会话的调用不擅自合并。
-- 每轮扫描都重新选择归属；父会话消失或重新出现时，缓存不会固化错误的去重结果。
+- 以数据根、会话 ID、完整事件指纹和相同事件在该会话内的出现序号记账。重扫、原样恢复、换日志版本不会重复计算相同事件；多次相同的普通调用仍逐次保留。
+- 每次用全账本判重。原调用已入账时，删掉原会话也不改归属；只有继承副本时暂记一份，后来找到原调用再转回，不额外累加。
 
 `deduplicated.records` 和 `deduplicated.tokens` 分别是本次全库快照剔除的重复记录数与词元数。
 所有聚合维度都使用去重后的记录，日期仍按原事件时间归属。
@@ -268,7 +282,7 @@ nssm start dsh-usage-web
 
 ```
 <开发路径>\dsh-token-dashboard\    ← 源码 + git 仓库；改这里、跑 selfcheck、打包
-<运行路径>\dsh_token_usage\         ← 只放 dsh-usage.exe 与 dashboard.html；服务指向这里
+<运行路径>\dsh_token_usage\         ← 服务指向这里；更新程序时保留独立账本及扫描缓存
 ```
 
 改完在开发路径验证无误，再 `Copy-Item` 覆盖运行路径的 exe（改前端只需覆盖 `dashboard.html`，
@@ -335,9 +349,8 @@ Get-NetTCPConnection -LocalPort 8793 -State Listen | ForEach-Object {
 ## 隐私说明
 
 - 只读，不修改 dsh 的任何文件。
-- **不读取会话正文**：只取 `assistant/message` 的 `usage` 与 `source`，以及
-  projcache 里的「标题」「工作目录」两个字段；`titleInput`（含首条提问原文）等键一律不读。
-- 磁盘缓存 `scan-cache.json` 只存**纯数字**数组与文件路径，不存标题、不存工作目录。
+- 日志在内存中解析，带用量的完整事件只用于计算判重摘要，正文不写入缓存或账本。投影只提取会话标题和工作目录，用于展示。
+- `scan-cache.json` 包含文件路径、签名和解析结果。独立账本只存数据根摘要、会话 ID、事件指纹及出现序号、继承标记、时间、供应商、模型与四项词元数，不存正文、标题或工作目录。
 - 无任何遥测与外部请求：源码中的 URL 只有 `http://127.0.0.1:*`，不访问互联网。
 - 无内置鉴权，默认只绑 `127.0.0.1`。
 

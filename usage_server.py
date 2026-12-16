@@ -30,6 +30,7 @@
 特性：
     * 启动全量扫描一次，之后每 REFRESH_SEC 秒做增量扫描（按 mtime+size 跳过未变文件）
     * 扫描缓存落盘，重启秒级恢复
+    * 用量单独记入 SQLite 历史账本；删除会话、清理扫描缓存和 --rebuild 不清账
     * 纯标准库；zstd 解压走 zstd_bridge 的四级降级
     * 不联网，默认只监听 127.0.0.1
 """
@@ -42,6 +43,8 @@ import threading
 import datetime
 import collections
 import hashlib
+import sqlite3
+from contextlib import closing
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse
 
@@ -244,6 +247,8 @@ def _res_dir():
 APPDIR = _exe_dir()          # 数据落这里：缓存、日志、可选的外部前端
 RESDIR = _res_dir()          # 随包资源读这里：内嵌的 dashboard.html 兜底副本
 CACHE_PATH = os.path.join(APPDIR, 'scan-cache.json')
+HISTORY_PATH = os.path.join(APPDIR, 'usage-history.sqlite3')
+HISTORY_VERSION = 1  # 与可随时重建的扫描缓存独立；未知版本必须报错，绝不重置。
 LOG_PATH = os.path.join(APPDIR, 'server.log')
 
 # scan-cache.json 的结构版本：**解析口径一改就要 +1**。
@@ -364,7 +369,7 @@ def _warn_empty_scan():
         return
     _EMPTY_WARNED['done'] = True
     log('-' * 62)
-    log('未扫到任何会话文件，看板会是空的。定位信息：')
+    log('未扫到当前会话文件，已入账的历史用量仍保留。定位信息：')
     log('  选中的数据根 : %s' % DSH)
     log('  判定来源     : %s' % DSH_SOURCE)
     log('  会话目录     : %s' % SESSIONS)
@@ -523,6 +528,9 @@ def parse_file(text, with_identity=False):
             payload = json.dumps(o, sort_keys=True, ensure_ascii=False,
                                  separators=(',', ':')).encode('utf-8')
             rec.extend([hashlib.sha256(payload).hexdigest(), False])
+            if not _valid_record(rec):
+                bad += 1
+                continue
         recs.append(rec)
     if with_identity and is_seeded and seed_end is not None:
         for rec in recs[:seed_end]:
@@ -536,24 +544,49 @@ def deduplicate_records(cache):
     缓存保留全部记录，每轮重新选择归属；有原调用时优先归给原会话，只有
     继承副本时按路径顺序保留一份。删除/重新出现父会话均不会丢掉仅存用量。
     """
+    rows = ((os.path.basename(os.path.dirname(fp)), *rec)
+            for fp in sorted(cache) for rec in cache[fp]['recs'])
+    return _deduplicate(rows)[0]
+
+
+def _deduplicate(rows):
+    """当前日志和永久账本共用同一套继承去重规则；输入按来源稳定排序。"""
     records = []
     originals = set()
     inherited = {}
-    for fp in sorted(cache):
-        sid = os.path.basename(os.path.dirname(fp))
-        for rec in cache[fp]['recs']:
-            row = (sid,) + tuple(rec[:7])
-            fingerprint, is_inherited = rec[7:9]
-            if is_inherited:
-                inherited.setdefault(fingerprint, row)
-            else:
-                # 即使两条普通调用的完整内容恰好相同，也不擅自合并。
-                originals.add(fingerprint)
-                records.append(row)
+    removed = {'records': 0, 'tokens': 0}
+    for entry in rows:
+        row, fingerprint, is_inherited = entry[:8], entry[8], entry[9]
+        if is_inherited:
+            inherited.setdefault(fingerprint, row)
+            removed['records'] += 1
+            removed['tokens'] += sum(row[4:8])
+        else:
+            # 非继承调用即使完整事件相同，也各自计入。
+            originals.add(fingerprint)
+            records.append(row)
     for fingerprint, row in inherited.items():
         if fingerprint not in originals:
             records.append(row)
-    return records
+            removed['records'] -= 1
+            removed['tokens'] -= sum(row[4:8])
+    return records, removed
+
+
+def _valid_record(rec):
+    """旧缓存也是首次入账的来源；不允许异常值污染长期账本。"""
+    if not (isinstance(rec, list) and len(rec) == 9
+            and type(rec[0]) in (int, float) and rec[0]
+            and isinstance(rec[1], str) and isinstance(rec[2], str)
+            and all(type(v) is int and 0 <= v < 2**63 for v in rec[3:7])
+            and isinstance(rec[7], str) and _re.fullmatch('[0-9a-f]{64}', rec[7])
+            and isinstance(rec[8], bool)):
+        return False
+    try:
+        datetime.datetime.fromtimestamp(rec[0])
+    except (ValueError, OverflowError, OSError):
+        return False
+    return True
 
 
 def load_cache():
@@ -580,14 +613,19 @@ def save_cache(cache):
 
 
 def scan(cache):
-    """增量扫描，返回 (新缓存, 记录, 重解析的文件数, 被跳过的脏记录数)。
+    """仅查看当前日志，供核对使用；实际看板由 build() 汇总永久账本。"""
+    current, parsed, bad = _scan_files(cache)
+    return current, deduplicate_records(current), parsed, bad
+
+
+def _scan_files(cache):
+    """增量扫描，返回 (新缓存, 重解析的文件数, 被跳过的脏记录数)。
 
     脏记录数**按文件存进缓存**再汇总，而不是只统计本轮解析出来的那些 ——
     否则重启后走了缓存，这个数会变回 0，明明还有脏记录却不再告警。
     """
     files = find_session_logs()
     new_cache = {}
-    records = []
     parsed = 0
     bad = 0
     # 先把「需要重解析」的文件挑出来，再一次性交给 zstd_bridge 批量解压 ——
@@ -600,14 +638,11 @@ def scan(cache):
             continue
         sig = [int(st.st_mtime), int(st.st_size)]
         ent = cache.get(fp)
-        if (ent and list(ent.get('sig') or []) == sig
+        if (isinstance(ent, dict) and ent.get('sig') == sig
                 and isinstance(ent.get('recs'), list)
-                and all(isinstance(r, list) and len(r) == 9
-                        and isinstance(r[7], str) and len(r[7]) == 64
-                        and isinstance(r[8], bool) for r in ent['recs'])):
-            # 签名没变：直接复用上次解析结果
-            new_cache[fp] = {'sig': sig, 'recs': ent.get('recs') or [],
-                             'bad': int(ent.get('bad') or 0)}
+                and all(_valid_record(r) for r in ent['recs'])):
+            # 同一个对象表示缓存命中，账本热刷新不必重写这份日志。
+            new_cache[fp] = ent
         else:
             # 签名变了或没缓存：先占位，等批量解压后填
             new_cache[fp] = {'sig': sig, 'recs': None, 'bad': 0}
@@ -639,16 +674,84 @@ def scan(cache):
             parsed += 1
 
     for fp, ent in new_cache.items():
-        if ent.get('recs') is None:      # 读失败没补上：这轮先不算它
-            ent['recs'] = []
+        if ent.get('recs') is None:
+            raise RuntimeError('部分会话未能解压，保留上次数据并在下轮重试')
         bad += int(ent.get('bad') or 0)
-    records = deduplicate_records(new_cache)
-    return new_cache, records, parsed, bad
+    return new_cache, parsed, bad
+
+
+# ---------------------------------------------------------------- 永久用量账本
+
+def _ledger_entries(previous, current, replay):
+    """以会话而不是文件路径标识调用；同一普通事件重复出现时，按出现次数分别记账。
+
+    首次启动还要接管旧 v2 缓存中已经没有日志的记录，包括 --rebuild。
+    稳定运行后，缓存只在账本事务提交后才更新，因此可以跳过未变化的文件。
+    """
+    scope = _normpath(os.path.abspath(SESSIONS)) + os.sep
+    if replay:
+        for fp, entry in previous.items():
+            if (entry is current.get(fp) or not isinstance(entry, dict)
+                    or not isinstance(entry.get('recs'), list)
+                    or not _normpath(os.path.abspath(fp)).startswith(scope)
+                    or not _LOG_RE.fullmatch(os.path.basename(fp))):
+                continue
+            yield fp, (r for r in entry['recs'] if _valid_record(r))
+    for fp, entry in current.items():
+        if replay or entry is not previous.get(fp):
+            yield fp, entry['recs']
+
+
+def _ledger_rows(source, entries):
+    for fp, recs in entries:
+        sid = os.path.basename(os.path.dirname(fp))
+        seen = collections.Counter()
+        for rec in recs:
+            fingerprint = rec[7]
+            seen[fingerprint] += 1
+            yield (source, sid, fingerprint, seen[fingerprint], *rec[:7], rec[8])
+
+
+def history_snapshot(previous, current, *, startup=False):
+    """先持久化本轮用量，再从同一快照做全历史去重。失败回滚，不清库、不降级成实时总数。"""
+    source = hashlib.sha256(os.fsencode(_normpath(os.path.abspath(SESSIONS)))).digest()
+    with closing(sqlite3.connect(HISTORY_PATH, timeout=10)) as db, db:
+        db.execute('BEGIN IMMEDIATE')
+        version = db.execute('PRAGMA user_version').fetchone()[0]
+        if version == 0:
+            db.execute('''CREATE TABLE events (
+                source BLOB NOT NULL, sid TEXT NOT NULL, fingerprint TEXT NOT NULL,
+                occurrence INTEGER NOT NULL, ts REAL NOT NULL, provider TEXT NOT NULL,
+                model TEXT NOT NULL, fresh INTEGER NOT NULL, output INTEGER NOT NULL,
+                cached INTEGER NOT NULL, cwrite INTEGER NOT NULL, inherited INTEGER NOT NULL,
+                PRIMARY KEY (source, sid, fingerprint, occurrence)
+            ) WITHOUT ROWID''')
+            db.execute('PRAGMA user_version = %d' % HISTORY_VERSION)
+        elif version != HISTORY_VERSION:
+            raise RuntimeError('不支持的历史账本版本 %d，已停止写入，请核对程序版本' % version)
+
+        replay = startup or not db.execute(
+            'SELECT 1 FROM events WHERE source = ? LIMIT 1', (source,)).fetchone()
+        entries = _ledger_entries(previous, current, replay)
+        # 跨刷新、日志恢复和版本副本均可重放。若上次只读到了种子前半段，
+        # 之后允许补确认继承身份；不因截断、日志消失等原因取消已有确认。
+        db.executemany('''INSERT INTO events
+            (source, sid, fingerprint, occurrence, ts, provider, model,
+             fresh, output, cached, cwrite, inherited)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(source, sid, fingerprint, occurrence) DO UPDATE SET inherited = 1
+            WHERE events.inherited = 0 AND excluded.inherited = 1''',
+            _ledger_rows(source, entries))
+        rows = db.execute('''SELECT sid, ts, provider, model, fresh, output, cached, cwrite,
+                                    fingerprint, inherited FROM events
+                             WHERE source = ? ORDER BY sid, fingerprint, occurrence''', (source,))
+        records, removed = _deduplicate(rows)
+    return records, removed
 
 
 # ---------------------------------------------------------------- 聚合
 
-def agg(records):
+def agg(records, live_sessions=None):
     """把逐条记录聚成看板要的各个维度。
 
     词元口径（四个桶互不重叠，加起来就是计费输入 + 输出）：
@@ -700,10 +803,19 @@ def agg(records):
     # 会话维度：带上标题与工作目录，免得前端只能显示看不懂的会话 ID
     meta = load_session_meta()
     sessions = []
+    history = {'version': HISTORY_VERSION, 'retainedSessions': 0,
+               'retainedRecords': 0, 'retainedTokens': 0}
     for k, v in ses.items():
-        m = meta.get(k) or {}
+        # 在截取排行榜之前计数；已消失的会话不再从旧投影泄露标题或目录。
+        retained = live_sessions is not None and k not in live_sessions
+        if retained:
+            history['retainedSessions'] += 1
+            history['retainedRecords'] += v['req']
+            history['retainedTokens'] += v['total']
+        m = {} if retained else (meta.get(k) or {})
         item = {
             'session': k,
+            'retained': retained,
             'title': m.get('title') or '',
             'cwd': m.get('cwd') or '',
         }
@@ -727,6 +839,7 @@ def agg(records):
         'sessions': sessions,
         'hours': hours,
         'recordCount': n,
+        'history': history,
     }
 
 
@@ -797,20 +910,31 @@ def build(force_full=False):
     try:
         with _LOCK:
             _STATE['building'] = True
+            startup = _STATE['data'] is None
         try:
-            cache = {} if force_full else load_cache()
-            new_cache, records, parsed, skipped = scan(cache)
-            # 仅在真有变化时落盘：文件集合与重解析数都没变，内容必然一样。
-            # 否则每 60 秒无条件重写一份几百 KB 的缓存（也等于让同步盘每分钟上传一次）。
-            if parsed or len(new_cache) != len(cache):
+            # --rebuild 仅禁止复用文件解析结果，不许跳过旧缓存向账本的迁移。
+            previous = load_cache()
+            scan_error = None
+            try:
+                new_cache, parsed, skipped = _scan_files({} if force_full else previous)
+            except Exception as e:
+                # 冷启动时即使解压器暂时不可用，也应能看到上次入账的数字。
+                if not startup:
+                    raise
+                new_cache, parsed, skipped = {}, 0, 0
+                scan_error = '当前日志扫描失败，仅展示已保存的历史：%s' % e
+                log(scan_error, level='warn')
+            try:
+                records, removed = history_snapshot(previous, new_cache, startup=startup)
+            except (sqlite3.Error, RuntimeError) as e:
+                raise RuntimeError('历史账本读写失败，本轮未更新，请保留数据库并检查权限和可用空间：%s' % e) from e
+            # 账本提交成功后才能淘汰旧缓存里已消失的日志。
+            if scan_error is None and (parsed or len(new_cache) != len(previous)):
                 save_cache(new_cache)
-            data = agg(records)
-            raw_records = [r for ent in new_cache.values() for r in ent['recs']]
-            data['deduplicated'] = {
-                'records': len(raw_records) - len(records),
-                'tokens': (sum(sum(r[3:7]) for r in raw_records)
-                           - sum(sum(r[4:8]) for r in records)),
-            }
+            live = {os.path.basename(os.path.dirname(fp)) for fp in new_cache}
+            data = agg(records, live)
+            data['deduplicated'] = removed
+            history = data['history']
             with _LOCK:
                 _STATE.update({
                     'data': data,
@@ -819,13 +943,13 @@ def build(force_full=False):
                     'files': len(new_cache),
                     'records': len(records),
                     'skipped': skipped,
-                    'error': None,
+                    'error': scan_error,
                 })
-            log('刷新完成：%d 文件（重解析 %d）/ %d 条记录 / 耗时 %.1fs'
-                % (len(new_cache), parsed, len(records), time.time() - started))
+            log('刷新完成：当前 %d 文件（重解析 %d）/ 累计 %d 条记录（其中 %d 条来自未扫到的会话）/ 耗时 %.1fs'
+                % (len(new_cache), parsed, len(records), history['retainedRecords'], time.time() - started))
             if skipped:
                 log('注意：%d 条请求记录的字段类型异常已跳过，看板总量略低于实际' % skipped)
-            if not new_cache:
+            if not new_cache and scan_error is None:
                 _warn_empty_scan()
         except Exception as e:
             with _LOCK:
@@ -970,6 +1094,7 @@ class Handler(BaseHTTPRequestHandler):
                       'version': BE_VER,
                       'cacheVersion': CACHE_VER,
                       'deduplicated': (_STATE['data'] or {}).get('deduplicated'),
+                      'history': (_STATE['data'] or {}).get('history'),
                       'dataRoot': DSH if _is_loopback(BIND) else os.path.basename(DSH),
                       'dataRootSource': DSH_SOURCE,
                       'zstdBackend': zstd_bridge.describe(),
@@ -1039,7 +1164,7 @@ def main():
         print('  版本：%s' % BE_VER)
         print('  浏览器打开：%s' % url)
         print('  数据根：%s' % DSH)
-        print('  关闭本窗口即停止服务；缓存与日志都写在同目录下。')
+        print('  关闭本窗口即停止服务；请保留同目录下的 usage-history.sqlite3 历史账本。')
         print('')
         if '--open' in ARGV:
             try:

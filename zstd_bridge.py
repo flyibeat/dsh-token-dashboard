@@ -99,9 +99,8 @@ def _backend_zstandard():
 def _backend_libzstd():
     """系统自带的 libzstd 动态库，用 ctypes 调 ZSTD_decompress。
 
-    只做**单次**解压（ZSTD_decompress 要求输出缓冲已知），所以需要先问
-    ZSTD_getFrameContentSize；返回 UNKNOWN(负数) 时放弃本后端 —— 多帧拼接的流
-    本来就该走别的后端。
+    ZSTD_decompress 一次解压全部拼接帧，按整份输入求输出上界。
+    首帧即使声明内容长度，也不能拿它当作整份日志的长度。
 
     这里不自己实现 zstd 解码器：一个完整的 zstd 解码器（FSE + Huffman + 序列执行）
     约 900 行，属于「自己写编译器」级别的风险，一旦有 bug 就是静默算错数；
@@ -148,12 +147,7 @@ def _backend_libzstd():
         sz = ctypes.c_size_t
         lib.ZSTD_decompress.restype = sz
         lib.ZSTD_decompress.argtypes = [ctypes.c_void_p, sz, ctypes.c_void_p, sz]
-        lib.ZSTD_getFrameContentSize.restype = ctypes.c_ulonglong
-        lib.ZSTD_getFrameContentSize.argtypes = [ctypes.c_void_p, sz]
-        # 一帧压缩后占多少字节 —— 用来在「一个文件里拼了多帧」时逐帧走
-        lib.ZSTD_findFrameCompressedSize.restype = sz
-        lib.ZSTD_findFrameCompressedSize.argtypes = [ctypes.c_void_p, sz]
-        # 内容大小未知时（DSH 的帧就不写 FCS）用它拿上界
+        # 对全部帧求上界；同时支持有、无 Frame_Content_Size 的帧。
         lib.ZSTD_decompressBound.restype = ctypes.c_ulonglong
         lib.ZSTD_decompressBound.argtypes = [ctypes.c_void_p, sz]
         lib.ZSTD_isError.restype = ctypes.c_uint
@@ -163,9 +157,7 @@ def _backend_libzstd():
     except Exception:
         return None
 
-    # ZSTD_CONTENTSIZE_UNKNOWN = 2^64-1，ZSTD_CONTENTSIZE_ERROR = 2^64-2
-    UNKNOWN = (1 << 64) - 1
-    ERROR = (1 << 64) - 2
+    ERROR = (1 << 64) - 2  # ZSTD_CONTENTSIZE_ERROR，UNKNOWN 比它大 1
 
     def _decode_one(data, path):
         """解一个文件。
@@ -179,11 +171,8 @@ def _backend_libzstd():
         """
         src = ctypes.create_string_buffer(data, len(data))
         n = len(data)
-        fcs = lib.ZSTD_getFrameContentSize(src, n)
-        if fcs == ERROR:
-            raise ZstdUnavailable('libzstd 读帧头失败（%s）' % path)
-        cap = fcs if fcs != UNKNOWN else lib.ZSTD_decompressBound(src, n)
-        if cap == UNKNOWN or cap >= ERROR or cap <= 0:
+        cap = lib.ZSTD_decompressBound(src, n)
+        if cap >= ERROR or cap <= 0:
             raise ZstdUnavailable('libzstd 无法估算帧大小（%s）' % path)
         dst = ctypes.create_string_buffer(int(cap))
         got = lib.ZSTD_decompress(dst, cap, src, n)

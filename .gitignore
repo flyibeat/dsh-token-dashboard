@@ -2,6 +2,8 @@
 
 scan-cache.json
 scan-cache.json.tmp
+usage-history.sqlite3
+usage-history.sqlite3-*
 server.log
 service.out.log
 service.err.log
